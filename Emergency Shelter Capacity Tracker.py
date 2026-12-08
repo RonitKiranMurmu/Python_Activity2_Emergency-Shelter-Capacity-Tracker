@@ -1,303 +1,253 @@
-"""
-Emergency Shelter Capacity Tracker (prototype)
-
-Features
-  1. Register shelters (location, capacity, facilities)
-  2. Record arrivals and departures (by person ID)
-  3. Suggest a shelter with enough room + requested facilities
-  4. Show occupancy % and list of full shelters
-
-Edge cases handled
-  - Arrival exceeds capacity
-  - Departure exceeds current occupancy / person not in that shelter
-  - Shelter lacks a required facility
-  - Duplicate person ID (already sheltered somewhere, or repeated in one request)
-
-Run:  python shelter_tracker.py          -> interactive menu
-      python shelter_tracker.py --demo   -> scripted demo of all edge cases
-"""
-
+"""Emergency shelter tracker with atomic transfers and replayable occupancy."""
 import sys
+from datetime import datetime
 
 
-# ----------------------------------------------------------------- errors ---
 class ShelterError(Exception):
-    """Base class for all tracker errors."""
-
-
-class DuplicateShelterError(ShelterError):
     pass
 
 
-class ShelterNotFoundError(ShelterError):
-    pass
+class DuplicateShelterError(ShelterError): pass
+class ShelterNotFoundError(ShelterError): pass
+class CapacityExceededError(ShelterError): pass
+class DepartureExceedsOccupancyError(ShelterError): pass
+class MissingFacilityError(ShelterError): pass
+class DuplicatePersonError(ShelterError): pass
 
 
-class CapacityExceededError(ShelterError):
-    pass
+def _text(value, label):
+    value = str(value).strip()
+    if not value:
+        raise ValueError(f"{label} cannot be empty. Please enter a value.")
+    return value
 
 
-class DepartureExceedsOccupancyError(ShelterError):
-    pass
+def _positive_int(value, label):
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive whole number.")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} must be a positive whole number.")
+    if str(value).strip() != str(n) or n <= 0:
+        raise ValueError(f"{label} must be a positive whole number.")
+    return n
 
 
-class MissingFacilityError(ShelterError):
-    pass
+def _names(values, label, optional=False):
+    if isinstance(values, str):
+        values = values.split(",")
+    result = [_text(x, label) for x in values]
+    if not result and not optional:
+        raise ValueError(f"{label} cannot be empty. Please enter at least one.")
+    if len(set(x.casefold() for x in result)) != len(result):
+        raise ValueError(f"{label} must not contain duplicates.")
+    if label == "Facilities" or label == "Required facilities":
+        invalid = [x for x in result if not any(c.isalpha() for c in x) or
+                   any(not (c.isalpha() or c.isspace() or c in "-_") for c in x)]
+        if invalid:
+            raise ValueError("Facility names must contain words using letters, spaces, hyphens, or underscores.")
+    return result
 
 
-class DuplicatePersonError(ShelterError):
-    pass
-
-
-# ------------------------------------------------------------------ model ---
 class Shelter:
-    def __init__(self, shelter_id, location, capacity, facilities):
-        if capacity <= 0:
-            raise ValueError("Capacity must be a positive integer.")
+    def __init__(self, shelter_id, location, capacity, facilities, reserve_pct):
         self.shelter_id = shelter_id
         self.location = location
         self.capacity = capacity
-        self.facilities = {f.strip().lower() for f in facilities if f.strip()}
-        self.occupants = set()  # person IDs currently inside
+        self.facilities = {f.casefold() for f in facilities}
+        self.reserve_pct = reserve_pct
+        self.occupants = set()
+        self.vulnerable = set()
 
     @property
-    def occupancy(self):
-        return len(self.occupants)
-
+    def occupancy(self): return len(self.occupants)
     @property
-    def available(self):
-        return self.capacity - self.occupancy
-
+    def available(self): return self.capacity - self.occupancy
     @property
-    def occupancy_pct(self):
-        return self.occupancy / self.capacity * 100
-
+    def reserved(self): return int(self.capacity * self.reserve_pct / 100)
     @property
-    def is_full(self):
-        return self.occupancy >= self.capacity
+    def occupancy_pct(self): return self.occupancy / self.capacity * 100
+    @property
+    def is_full(self): return self.available == 0
 
 
 class ShelterTracker:
-    def __init__(self):
-        self.shelters = {}       # shelter_id -> Shelter
-        self.person_location = {}  # person_id -> shelter_id (global duplicate check)
+    def __init__(self, vulnerable_reserve_pct=20, distance_matrix=None):
+        if isinstance(vulnerable_reserve_pct, bool) or not isinstance(vulnerable_reserve_pct, (int, float)) or not 0 <= vulnerable_reserve_pct <= 100:
+            raise ValueError("Vulnerable reserve percentage must be between 0 and 100.")
+        self.default_reserve_pct = vulnerable_reserve_pct
+        self.distance_matrix = distance_matrix or {}
+        self.shelters = {}
+        self.person_location = {}
+        self.event_log = []
 
-    # 1. Register ------------------------------------------------------------
-    def register_shelter(self, shelter_id, location, capacity, facilities=()):
-        if shelter_id in self.shelters:
-            raise DuplicateShelterError(f"Shelter '{shelter_id}' already exists.")
-        self.shelters[shelter_id] = Shelter(shelter_id, location, capacity, facilities)
-        return self.shelters[shelter_id]
+    def _event(self, kind, **data):
+        self.event_log.append({"timestamp": datetime.now().astimezone().isoformat(), "type": kind, **data})
 
-    def _get(self, shelter_id):
-        try:
-            return self.shelters[shelter_id]
-        except KeyError:
-            raise ShelterNotFoundError(f"Shelter '{shelter_id}' not found.")
+    def register_shelter(self, shelter_id, location, capacity, facilities, reserve_pct=None):
+        sid = _text(shelter_id, "Shelter ID")
+        loc = _text(location, "Location")
+        if not any(c.isalpha() for c in loc) or any(not (c.isalpha() or c.isspace() or c in "-_'.,") for c in loc):
+            raise ValueError("Location must contain a place name using letters and ordinary punctuation.")
+        cap = _positive_int(capacity, "Capacity")
+        fac = _names(facilities, "Facilities")
+        pct = self.default_reserve_pct if reserve_pct is None else reserve_pct
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 <= pct <= 100:
+            raise ValueError("Reserve percentage must be between 0 and 100.")
+        if sid in self.shelters:
+            raise DuplicateShelterError(f"Shelter '{sid}' already exists.")
+        self.shelters[sid] = Shelter(sid, loc, cap, fac, pct)
+        self._event("register", shelter_id=sid, location=loc, capacity=cap,
+                    facilities=sorted(self.shelters[sid].facilities), reserve_pct=pct)
+        return self.shelters[sid]
 
-    # 2. Arrivals / departures ----------------------------------------------
-    def record_arrival(self, shelter_id, person_ids, required_facilities=()):
-        """Admit people. All-or-nothing: nothing changes if any check fails."""
+    def _get(self, sid):
+        sid = _text(sid, "Shelter ID")
+        if sid not in self.shelters: raise ShelterNotFoundError(f"Shelter '{sid}' not found.")
+        return self.shelters[sid]
+
+    def _validate_people(self, person_ids):
+        ids = _names(person_ids, "Person IDs")
+        already = [p for p in ids if p in self.person_location]
+        if already: raise DuplicatePersonError(f"Already sheltered: {', '.join(already)}")
+        return ids
+
+    def record_arrival(self, shelter_id, person_ids, required_facilities=(), vulnerable_ids=()):
         shelter = self._get(shelter_id)
-        person_ids = list(person_ids)
-
-        # Duplicate within the same request
-        repeated = {p for p in person_ids if person_ids.count(p) > 1}
-        if repeated:
-            raise DuplicatePersonError(
-                f"Person ID(s) repeated in request: {sorted(repeated)}")
-
-        # Duplicate across the system (already in a shelter)
-        already = {p: self.person_location[p] for p in person_ids
-                   if p in self.person_location}
-        if already:
-            details = ", ".join(f"{p} (in {s})" for p, s in already.items())
-            raise DuplicatePersonError(f"Already sheltered: {details}")
-
-        # Required facilities
-        need = {f.strip().lower() for f in required_facilities if f.strip()}
+        ids = self._validate_people(person_ids)
+        vulnerable = set(_names(vulnerable_ids, "Vulnerable person IDs", optional=True))
+        if not vulnerable <= set(ids): raise ValueError("Vulnerable IDs must be included in the arriving person IDs.")
+        need = {x.casefold() for x in _names(required_facilities, "Required facilities", optional=True)}
         missing = need - shelter.facilities
-        if missing:
-            raise MissingFacilityError(
-                f"{shelter_id} lacks required facility: {sorted(missing)}")
-
-        # Capacity
-        if len(person_ids) > shelter.available:
-            raise CapacityExceededError(
-                f"{shelter_id} has {shelter.available} free spot(s); "
-                f"{len(person_ids)} arriving.")
-
-        for p in person_ids:
-            shelter.occupants.add(p)
-            self.person_location[p] = shelter_id
+        if missing: raise MissingFacilityError(f"{shelter.shelter_id} lacks: {', '.join(sorted(missing))}")
+        if len(ids) > shelter.available: raise CapacityExceededError(f"{shelter.shelter_id} has {shelter.available} free spots.")
+        regular_now = len(shelter.occupants - shelter.vulnerable)
+        regular_arrivals = len(set(ids) - vulnerable)
+        regular_limit = shelter.capacity - shelter.reserved
+        if regular_now + regular_arrivals > regular_limit:
+            raise CapacityExceededError(f"Regular capacity is reserved: only {max(0, regular_limit-regular_now)} non-reserved spot(s) remain.")
+        for p in ids:
+            shelter.occupants.add(p); self.person_location[p] = shelter.shelter_id
+        shelter.vulnerable.update(vulnerable)
+        self._event("arrival", shelter_id=shelter.shelter_id, person_ids=ids, vulnerable_ids=sorted(vulnerable))
 
     def record_departure(self, shelter_id, person_ids):
-        """Release people. All-or-nothing."""
-        shelter = self._get(shelter_id)
-        person_ids = list(person_ids)
+        shelter = self._get(shelter_id); ids = _names(person_ids, "Person IDs")
+        absent = [p for p in ids if p not in shelter.occupants]
+        if absent: raise DepartureExceedsOccupancyError(f"Not registered in {shelter.shelter_id}: {', '.join(absent)}")
+        for p in ids:
+            shelter.occupants.remove(p); shelter.vulnerable.discard(p); del self.person_location[p]
+        self._event("departure", shelter_id=shelter.shelter_id, person_ids=ids)
 
-        if len(person_ids) > shelter.occupancy:
-            raise DepartureExceedsOccupancyError(
-                f"{shelter_id} has only {shelter.occupancy} occupant(s); "
-                f"{len(person_ids)} departing.")
+    def transfer(self, source_id, destination_id, person_ids, required_facilities=()):
+        """Move a group atomically, preserving vulnerable flags and logging one event."""
+        source = self._get(source_id); dest = self._get(destination_id)
+        if source is dest: raise ValueError("Source and destination shelters must differ.")
+        ids = _names(person_ids, "Person IDs")
+        absent = [p for p in ids if p not in source.occupants]
+        if absent: raise DepartureExceedsOccupancyError(f"Not in source shelter: {', '.join(absent)}")
+        need = {x.casefold() for x in _names(required_facilities, "Required facilities", optional=True)}
+        if not need <= dest.facilities: raise MissingFacilityError(f"Destination lacks: {', '.join(sorted(need-dest.facilities))}")
+        if len(ids) > dest.available: raise CapacityExceededError(f"Destination has {dest.available} free spots.")
+        vulnerable = set(ids) & source.vulnerable
+        regular_now = len(dest.occupants - dest.vulnerable)
+        regular_in = len(set(ids) - vulnerable)
+        if regular_now + regular_in > dest.capacity - dest.reserved:
+            raise CapacityExceededError("Destination's non-reserved capacity would be exceeded.")
+        # All checks complete before any state changes: commit both sides together.
+        for p in ids: source.occupants.remove(p); source.vulnerable.discard(p)
+        for p in ids: dest.occupants.add(p); self.person_location[p] = dest.shelter_id
+        dest.vulnerable.update(vulnerable)
+        self._event("transfer", source_id=source.shelter_id, destination_id=dest.shelter_id,
+                    person_ids=ids, vulnerable_ids=sorted(vulnerable))
 
-        not_here = [p for p in person_ids if p not in shelter.occupants]
-        if not_here:
-            raise DepartureExceedsOccupancyError(
-                f"Not registered in {shelter_id}: {not_here}")
+    def suggest_shelter(self, party_size, required_facilities=(), location=None, vulnerable_count=0):
+        size = _positive_int(party_size, "Party size")
+        vc = int(vulnerable_count)
+        if vc < 0 or vc > size: raise ValueError("Vulnerable count must be between zero and party size.")
+        need = {x.casefold() for x in _names(required_facilities, "Required facilities", optional=True)}
+        if location is not None: location = _text(location, "Preferred location")
+        candidates = []
+        for s in self.shelters.values():
+            if s.available < size or not need <= s.facilities: continue
+            regular_free = s.capacity - s.reserved - len(s.occupants - s.vulnerable)
+            if regular_free < size - vc: continue
+            key = (location is None or s.location.casefold() != location.casefold(),
+                   -len(need & s.facilities), -s.available,
+                   self.distance_matrix.get(location, {}).get(s.shelter_id, float("inf")) if location else 0,
+                   s.shelter_id)
+            candidates.append((key, s))
+        return min(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
-        for p in person_ids:
-            shelter.occupants.remove(p)
-            del self.person_location[p]
+    def occupancy_at(self, timestamp):
+        """Replay logged operations through an ISO timestamp; returns shelter -> people."""
+        cutoff = datetime.fromisoformat(timestamp)
+        state = {}
+        for event in self.event_log:
+            if datetime.fromisoformat(event["timestamp"]) > cutoff: break
+            kind = event["type"]
+            if kind == "register": state[event["shelter_id"]] = set()
+            elif kind == "arrival": state[event["shelter_id"]].update(event["person_ids"])
+            elif kind == "departure": state[event["shelter_id"]].difference_update(event["person_ids"])
+            elif kind == "transfer":
+                state[event["source_id"]].difference_update(event["person_ids"])
+                state[event["destination_id"]].update(event["person_ids"])
+        return {sid: frozenset(people) for sid, people in state.items()}
 
-    # 3. Suggest -------------------------------------------------------------
-    def suggest_shelter(self, party_size, required_facilities=(), location=None):
-        """Return the best matching Shelter, or None.
-
-        Candidates must have enough free spots and all required facilities.
-        Ranking: same location first (if given), then most free capacity.
-        """
-        need = {f.strip().lower() for f in required_facilities if f.strip()}
-        candidates = [s for s in self.shelters.values()
-                      if s.available >= party_size and need <= s.facilities]
-        if not candidates:
-            return None
-
-        def rank(s):
-            same_loc = location is not None and s.location.lower() == location.lower()
-            return (not same_loc, -s.available)
-
-        return min(candidates, key=rank)
-
-    # 4. Reports -------------------------------------------------------------
-    def full_shelters(self):
-        return [s for s in self.shelters.values() if s.is_full]
+    def full_shelters(self): return [s for s in self.shelters.values() if s.is_full]
 
     def occupancy_report(self):
-        lines = [f"{'ID':<8}{'Location':<16}{'Occ/Cap':<10}{'Occ %':>7}  "
-                 f"{'Status':<7} Facilities"]
-        lines.append("-" * 78)
+        lines = [f"{'ID':<12}{'Location':<20}{'Occ/Cap':<12}{'Occ %':>7}  Reserve  Facilities"]
         for s in self.shelters.values():
-            status = "FULL" if s.is_full else "open"
-            lines.append(
-                f"{s.shelter_id:<8}{s.location:<16}"
-                f"{s.occupancy}/{s.capacity:<8}{s.occupancy_pct:>6.1f}%  "
-                f"{status:<7} {', '.join(sorted(s.facilities)) or '-'}")
-        full = self.full_shelters()
-        lines.append("")
-        lines.append("Full shelters: " +
-                     (", ".join(s.shelter_id for s in full) if full else "none"))
+            lines.append(f"{s.shelter_id:<12}{s.location:<20}{s.occupancy}/{s.capacity:<9}{s.occupancy_pct:>6.1f}%  {s.reserved:<7} {', '.join(sorted(s.facilities))}")
         return "\n".join(lines)
 
 
-# ------------------------------------------------------------------- demo ---
-def _try(label, fn, *args, **kwargs):
-    try:
-        result = fn(*args, **kwargs)
-        print(f"[OK]    {label}")
-        return result
-    except ShelterError as e:
-        print(f"[ERROR] {label}\n        -> {type(e).__name__}: {e}")
-
-
-def run_demo():
-    t = ShelterTracker()
-    print("=== Registering shelters ===")
-    t.register_shelter("S1", "Downtown", 5, ["medical", "food", "pets"])
-    t.register_shelter("S2", "Riverside", 3, ["food"])
-    t.register_shelter("S3", "Hilltop", 4, ["medical", "wheelchair"])
-    _try("Duplicate shelter ID", t.register_shelter, "S1", "Elsewhere", 10)
-
-    print("\n=== Normal arrivals ===")
-    _try("2 arrive at S1", t.record_arrival, "S1", ["P1", "P2"])
-    _try("3 arrive at S2 (fills it)", t.record_arrival, "S2", ["P3", "P4", "P5"])
-
-    print("\n=== Edge cases ===")
-    _try("Arrival exceeds capacity (S1 free=3, 4 arrive)",
-         t.record_arrival, "S1", ["P6", "P7", "P8", "P9"])
-    _try("Departure exceeds occupancy (S1 has 2, 3 leave)",
-         t.record_departure, "S1", ["P1", "P2", "P99"])
-    _try("Person not in this shelter (P3 is in S2)",
-         t.record_departure, "S1", ["P3"])
-    _try("Missing facility (S2 has no 'medical')",
-         t.record_arrival, "S2", ["P10"], ["medical"])
-    _try("Duplicate person ID (P1 already in S1)",
-         t.record_arrival, "S3", ["P1"])
-    _try("Duplicate ID inside one request",
-         t.record_arrival, "S3", ["P20", "P20"])
-
-    print("\n=== Suggestions ===")
-    for size, fac, loc in [(2, ["medical"], None), (1, ["food"], "Riverside"),
-                           (3, ["wheelchair"], None), (1, ["pets"], None)]:
-        s = t.suggest_shelter(size, fac, loc)
-        print(f"Party of {size}, needs {fac}, near {loc}: "
-              f"{s.shelter_id + ' (' + s.location + ')' if s else 'NO MATCH'}")
-
-    print("\n=== Departure, then report ===")
-    _try("P3 leaves S2", t.record_departure, "S2", ["P3"])
-    print()
-    print(t.occupancy_report())
-
-
-# ------------------------------------------------------------ interactive ---
-def _split(text):
-    return [x.strip() for x in text.split(",") if x.strip()]
+def _split(prompt, optional=False):
+    value = input(prompt).strip()
+    if not value and optional: return []
+    return _names(value.split(","), prompt.rstrip(": "))
 
 
 def run_menu():
     t = ShelterTracker()
-    menu = """
-=== Emergency Shelter Tracker ===
-1. Register shelter
-2. Record arrival
-3. Record departure
-4. Suggest shelter
-5. Occupancy report / full shelters
-0. Exit
-"""
+    menu = "\n=== Emergency Shelter Tracker ===\n1. Register shelter\n2. Record arrival\n3. Record departure\n4. Suggest shelter\n5. Occupancy report\n6. Transfer between shelters\n7. Replay occupancy at a time\n0. Exit\n"
     while True:
         print(menu)
-        choice = input("Choose: ").strip()
         try:
+            choice = _text(input("Choose: "), "Choice")
+            if choice == "0": break
             if choice == "1":
-                sid = input("Shelter ID: ").strip()
-                loc = input("Location: ").strip()
-                cap = int(input("Capacity: "))
-                fac = _split(input("Facilities (comma-separated): "))
-                t.register_shelter(sid, loc, cap, fac)
-                print("Registered.")
+                sid = _text(input("Shelter ID: "), "Shelter ID")
+                loc = _text(input("Location: "), "Location")
+                cap = _positive_int(input("Capacity: "), "Capacity")
+                fac = _split("Facilities (comma-separated): ")
+                reserve = input("Vulnerable reserve percentage [20]: ").strip()
+                t.register_shelter(sid, loc, cap, fac, float(reserve) if reserve else None); print("Registered.")
             elif choice == "2":
-                sid = input("Shelter ID: ").strip()
-                ids = _split(input("Person IDs (comma-separated): "))
-                need = _split(input("Required facilities (optional): "))
-                t.record_arrival(sid, ids, need)
-                print("Arrival recorded.")
+                sid = _text(input("Shelter ID: "), "Shelter ID"); ids = _split("Person IDs (comma-separated): ")
+                need = _split("Required facilities (optional): ", True); vuln = _split("Vulnerable person IDs (optional): ", True)
+                t.record_arrival(sid, ids, need, vuln); print("Arrival recorded.")
             elif choice == "3":
-                sid = input("Shelter ID: ").strip()
-                ids = _split(input("Person IDs (comma-separated): "))
-                t.record_departure(sid, ids)
-                print("Departure recorded.")
+                t.record_departure(_text(input("Shelter ID: "), "Shelter ID"), _split("Person IDs: ")); print("Departure recorded.")
             elif choice == "4":
-                size = int(input("Party size: "))
-                need = _split(input("Required facilities (optional): "))
+                size = _positive_int(input("Party size: "), "Party size"); need = _split("Required facilities (optional): ", True)
                 loc = input("Preferred location (optional): ").strip() or None
-                s = t.suggest_shelter(size, need, loc)
-                if s:
-                    print(f"Suggested: {s.shelter_id} in {s.location} "
-                          f"({s.available} spots free)")
-                else:
-                    print("No shelter matches those requirements.")
-            elif choice == "5":
-                print(t.occupancy_report())
-            elif choice == "0":
-                break
-            else:
-                print("Invalid choice.")
-        except ShelterError as e:
-            print(f"Error: {e}")
-        except ValueError as e:
-            print(f"Invalid input: {e}")
+                vc = int(input("Vulnerable people in party [0]: ").strip() or "0")
+                s = t.suggest_shelter(size, need, loc, vc)
+                print(f"Suggested: {s.shelter_id} in {s.location} ({s.available} spots free)" if s else "No shelter matches those requirements.")
+            elif choice == "5": print(t.occupancy_report())
+            elif choice == "6":
+                src = _text(input("From shelter ID: "), "Source shelter"); dst = _text(input("To shelter ID: "), "Destination shelter")
+                ids = _split("Person IDs: "); need = _split("Required facilities (optional): ", True)
+                t.transfer(src, dst, ids, need); print("Transfer completed atomically.")
+            elif choice == "7":
+                stamp = _text(input("ISO timestamp: "), "Timestamp")
+                for sid, people in t.occupancy_at(stamp).items(): print(f"{sid}: {', '.join(sorted(people)) or 'empty'}")
+            else: print("Invalid choice. Please enter a listed option.")
+        except (ShelterError, ValueError) as e: print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    run_demo() if "--demo" in sys.argv else run_menu()
+    run_menu()
